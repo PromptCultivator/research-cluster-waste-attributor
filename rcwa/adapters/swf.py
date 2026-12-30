@@ -90,8 +90,38 @@ def parse_swf_pragmas(lines: list[str]) -> dict[str, str]:
     return pragmas
 
 
+def _parse_extended_properties(prop_str: str) -> tuple[str | None, int | None, int | None]:
+    """Parse extended SWF field 20 (e.g. 'frontier:excl:9408x112').
+
+    Returns:
+        tuple[str | None, int | None, int | None]: (partition_hint, nodes, cores_per_node)
+    """
+    text = prop_str.strip()
+    if not text or text == "-1":
+        return None, None, None
+
+    tokens = text.split(":")
+    partition_hint: str | None = None
+    if tokens[0] and tokens[0].lower() != "all":
+        partition_hint = tokens[0]
+
+    shape_token = tokens[-1]
+    if "x" in shape_token:
+        left, right = shape_token.split("x", 1)
+        try:
+            n_nodes = int(left)
+            c_per_node = int(right)
+            if n_nodes > 0 and c_per_node > 0:
+                return partition_hint, n_nodes, c_per_node
+        except ValueError:
+            pass
+
+    return partition_hint, None, None
+
+
 def parse_swf_with_pragmas(
     source: Path | IO[str] | str,
+    mode: Literal["auto", "standard", "frontier"] = "auto",
 ) -> tuple[pl.DataFrame, dict[str, Any]]:
     """Parse SWF trace and return both canonical DataFrame and header pragmas."""
     line_iter, is_empty = _get_line_iterator(source)
@@ -135,14 +165,31 @@ def parse_swf_with_pragmas(
         run_val = int(float(parts[3]))
         run_s = max(0, run_val)
 
-        # 5. Allocated Processors
-        alloc_cpus_val = int(float(parts[4]))
-        alloc_cpus = max(1, alloc_cpus_val)
+        # Check for Frontier 21-field extended SWF layout
+        ext_partition: str | None = None
+        ext_nodes: int | None = None
+        ext_cores_per_node: int | None = None
+        is_frontier = False
+        if mode != "standard" and len(parts) >= 21:
+            ext_partition, ext_nodes, ext_cores_per_node = _parse_extended_properties(parts[20])
+            if mode == "frontier" or (ext_nodes is not None and ext_cores_per_node is not None):
+                is_frontier = ext_nodes is not None and ext_cores_per_node is not None
 
-        # 6. Average CPU Time Used (seconds per proc; -1 for missing)
+        # 5. Allocated Processors (or nodes in Frontier 21-field format)
+        alloc_cpus_val = int(float(parts[4]))
+        if is_frontier and ext_nodes is not None and ext_cores_per_node is not None:
+            nodes_count = ext_nodes
+            alloc_cpus = ext_nodes * ext_cores_per_node
+        else:
+            nodes_count = 1
+            alloc_cpus = max(1, alloc_cpus_val)
+
+        # 6. Average CPU Time Used (seconds per proc; -1 or unused in Frontier)
         avg_cpu = float(parts[5])
-        if avg_cpu >= 0:
-            cpu_time_used_s: float | None = avg_cpu * alloc_cpus
+        if is_frontier:
+            cpu_time_used_s: float | None = None
+        elif avg_cpu >= 0:
+            cpu_time_used_s = avg_cpu * alloc_cpus
         else:
             cpu_time_used_s = None
 
@@ -155,7 +202,13 @@ def parse_swf_with_pragmas(
 
         # 8. Requested Processors (-1 for missing)
         req_cpus_val = int(float(parts[7]))
-        req_cpus = req_cpus_val if req_cpus_val > 0 else alloc_cpus
+        if is_frontier and ext_nodes is not None and ext_cores_per_node is not None:
+            if req_cpus_val <= 0 or req_cpus_val == alloc_cpus_val or req_cpus_val == ext_nodes:
+                req_cpus = alloc_cpus
+            else:
+                req_cpus = req_cpus_val
+        else:
+            req_cpus = req_cpus_val if req_cpus_val > 0 else alloc_cpus
 
         # 10. Requested Memory (KB per proc; -1 for missing) -> total MB
         req_mem_kb_proc = float(parts[9])
@@ -179,15 +232,28 @@ def parse_swf_with_pragmas(
         exec_val = int(float(parts[13])) if len(parts) > 13 else -1
         command_hash = str(exec_val) if exec_val != -1 else None
 
-        # 15. Queue Number / 16. Partition Number
+        # 15. Queue Number / 16. Partition Number (fallback to field 20 cluster hint)
         queue_val = int(float(parts[14])) if len(parts) > 14 else -1
         part_val = int(float(parts[15])) if len(parts) > 15 else -1
         if queue_val != -1:
             partition = str(queue_val)
         elif part_val != -1:
             partition = str(part_val)
+        elif is_frontier and ext_partition:
+            partition = ext_partition
         else:
             partition = None
+
+        # 19. Used GPUs (field index 18 in Frontier 21-field format)
+        alloc_gpus = 0
+        if is_frontier and len(parts) > 18:
+            try:
+                gpu_val = int(float(parts[18]))
+                if gpu_val > 0:
+                    alloc_gpus = gpu_val
+            except ValueError:
+                pass
+        req_gpus = alloc_gpus
 
         # Timestamps
         start_time = (
@@ -227,9 +293,9 @@ def parse_swf_with_pragmas(
                 "cpu_time_used_s": cpu_time_used_s,
                 "req_mem_mb": req_mem_mb,
                 "max_rss_mb": max_rss_mb,
-                "req_gpus": 0,
-                "alloc_gpus": 0,
-                "nodes": 1,
+                "req_gpus": req_gpus,
+                "alloc_gpus": alloc_gpus,
+                "nodes": nodes_count,
                 "node_list": None,
                 "reserved_core_s": reserved_core_s,
                 "reserved_mem_mb_s": reserved_mem_mb_s,
@@ -247,6 +313,7 @@ def parse_swf_with_pragmas(
 def parse_swf(
     source: Path | IO[str] | str,
     return_pragmas: Literal[False] = False,
+    mode: Literal["auto", "standard", "frontier"] = "auto",
 ) -> pl.DataFrame: ...
 
 
@@ -254,15 +321,17 @@ def parse_swf(
 def parse_swf(
     source: Path | IO[str] | str,
     return_pragmas: Literal[True],
+    mode: Literal["auto", "standard", "frontier"] = "auto",
 ) -> tuple[pl.DataFrame, dict[str, Any]]: ...
 
 
 def parse_swf(
     source: Path | IO[str] | str,
     return_pragmas: bool = False,
+    mode: Literal["auto", "standard", "frontier"] = "auto",
 ) -> pl.DataFrame | tuple[pl.DataFrame, dict[str, Any]]:
     """Parse SWF accounting trace returning a canonical Polars DataFrame."""
-    df, pragmas = parse_swf_with_pragmas(source)
+    df, pragmas = parse_swf_with_pragmas(source, mode=mode)
     if return_pragmas:
         return df, pragmas
     return df

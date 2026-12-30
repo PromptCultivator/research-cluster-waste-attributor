@@ -471,7 +471,7 @@ def report(
             canonical_df = loaded_df
             attr_df = attribute_trace(canonical_df, policy=policy)
     else:
-        is_swf_trace = trace_path.suffix.lower() in (".swf", ".swf.gz")
+        is_swf_trace = trace_path.name.lower().endswith((".swf", ".swf.gz"))
         if not is_swf_trace:
             try:
                 head_sample = trace_path.read_text(encoding="utf-8", errors="ignore")[:500]
@@ -577,7 +577,7 @@ def run(
     if trace_path.suffix.lower() == ".parquet":
         canonical_df = pl.read_parquet(trace_path)
     else:
-        is_swf_trace = trace_path.suffix.lower() in (".swf", ".swf.gz")
+        is_swf_trace = trace_path.name.lower().endswith((".swf", ".swf.gz"))
         if not is_swf_trace:
             try:
                 head_sample = trace_path.read_text(encoding="utf-8", errors="ignore")[:500]

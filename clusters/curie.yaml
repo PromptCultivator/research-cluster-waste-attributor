@@ -1,0 +1,7 @@
+# CEA-Curie Cluster Specification (total 93,312 cores modeled as a single pool for SWF nodes=1)
+
+cluster_name: "cea_curie"
+node_count: 1
+cores_per_node: 93312
+mem_mb_per_node: 373248000
+core_to_mem_ratio: 0.25

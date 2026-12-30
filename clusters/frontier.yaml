@@ -1,0 +1,7 @@
+# Frontier Exascale Cluster Specification (9,632 nodes × 112 cores/node)
+
+cluster_name: "frontier"
+node_count: 9632
+cores_per_node: 112
+mem_mb_per_node: 524288
+core_to_mem_ratio: 0.25

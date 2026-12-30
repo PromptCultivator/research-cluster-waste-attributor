@@ -224,3 +224,51 @@ def test_swf_null_bytes_raises() -> None:
     """Verify parse_swf detects null bytes in string input."""
     with pytest.raises(ValueError, match="Binary or null bytes detected"):
         parse_swf("1 0 10\x00 100 4")
+
+
+def test_swf_frontier_21field_auto_unpacking() -> None:
+    """Verify Frontier 21-field SWF unpacks NxC cores, nodes, GPUs, and partition from field 20."""
+    raw = (
+        "; UnixStartTime: 1735689600\n"
+        "1 0 4188979 1202 9408 0 -1 9408 1200 -1 -2 0 0 -1 -1 -1 -1 -1 -1 -1 frontier:excl:9408x112\n"
+        "37 100 10 19579 1024 172 -1 1024 20000 -1 1 5 2 -1 -1 -1 -1 -1 1024 -1 frontier:excl:128x112\n"
+        "42 200 5 60 2 10 -1 2 120 -1 0 7 3 -1 4 -1 -1 -1 16 -1 all:excl:2x64\n"
+    )
+    df = parse_swf(raw)
+    assert df.height == 3
+
+    row1 = df.filter(pl.col("job_id") == "1")
+    assert row1.select("nodes").item() == 9408
+    assert row1.select("alloc_cpus").item() == 9408 * 112
+    assert row1.select("req_cpus").item() == 9408 * 112
+    assert row1.select("alloc_gpus").item() == 0
+    assert row1.select("partition").item() == "frontier"
+    assert row1.select("cpu_time_used_s").item() is None
+    assert row1.select("reserved_core_s").item() == 9408 * 112 * 1202
+
+    row37 = df.filter(pl.col("job_id") == "37")
+    assert row37.select("nodes").item() == 128
+    assert row37.select("alloc_cpus").item() == 128 * 112
+    assert row37.select("req_cpus").item() == 128 * 112
+    assert row37.select("alloc_gpus").item() == 1024
+    assert row37.select("req_gpus").item() == 1024
+    assert row37.select("state").item() == "COMPLETED"
+
+    row42 = df.filter(pl.col("job_id") == "42")
+    assert row42.select("nodes").item() == 2
+    assert row42.select("alloc_cpus").item() == 128
+    assert row42.select("partition").item() == "4"
+    assert row42.select("alloc_gpus").item() == 16
+    assert row42.select("state").item() == "FAILED"
+
+
+def test_swf_frontier_standard_mode_override() -> None:
+    """Verify mode='standard' preserves 18-field behavior even when 21 fields are present."""
+    raw = "1 0 10 100 8 50 -1 8 200 -1 1 2 3 -1 -1 -1 -1 -1 16 -1 frontier:excl:8x112\n"
+    df = parse_swf(raw, mode="standard")
+    assert df.height == 1
+    assert df.select("nodes").item() == 1
+    assert df.select("alloc_cpus").item() == 8
+    assert df.select("alloc_gpus").item() == 0
+    assert df.select("cpu_time_used_s").item() == 400.0
+    assert df.select("partition").item() is None
